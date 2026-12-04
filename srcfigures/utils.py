@@ -7,6 +7,12 @@ from scipy.spatial.distance import jensenshannon
 from egttools import sample_unit_simplex
 from itertools import product
 
+from scipy.special import expit, log_expit, softmax
+from scipy.optimize import minimize_scalar, minimize
+
+from dataclasses import dataclass
+from typing import Callable, Sequence
+
 
 def get_raw_data(path_to_raw_data: str) -> pd.DataFrame :
     df = pd.read_csv(path_to_raw_data)
@@ -380,9 +386,395 @@ def run_asymmetric_replicator(nb_runs : int,
     
     return timepoints, results_x, avg_x, results_y, avg_y
         
-    
 
-    
+################################################ AQRE
+
+
+
+
+
+def qre_log_probs(payoffs_A, payoffs_B, lam):
+    """
+    Compute log outcome probabilities under logit AQRE.
+
+    Player A moves at even indices, B at odd indices.
+    The last index represents a mandatory terminal outcome.
+
+    lam = 0: random choice (50/50) at each decision node.
+    lam > 0: increasing sensitivity to expected payoffs.
+    """
+    a = np.asarray(payoffs_A, dtype=float)
+    b = np.asarray(payoffs_B, dtype=float)
+
+    if a.ndim != 1 or b.shape != a.shape or a.size == 0:
+        raise ValueError("Payoff arrays must be nonempty and equal length.")
+
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("Payoffs must be finite.")
+
+    if not np.isfinite(lam) or lam < 0:
+        raise ValueError("lambda must be finite and nonnegative.")
+
+    payoffs = np.column_stack((a, b))
+    n = len(a)
+
+    # Terminal continuation value for both players
+    future_value = payoffs[-1].copy()
+
+    log_stop = np.empty(n - 1)
+    log_continue = np.empty(n - 1)
+
+    # Backward induction
+    for i in range(n - 2, -1, -1):
+        mover = i % 2  # 0 = A, 1 = B
+
+        stop_utility = payoffs[i, mover]
+        continue_utility = future_value[mover]
+
+        delta = lam * (stop_utility - continue_utility)
+
+        log_stop[i] = log_expit(delta)
+        log_continue[i] = log_expit(-delta)
+
+        p_stop = expit(delta)
+        p_continue = expit(-delta)
+
+        # Expected payoffs conditional on reaching step i
+        future_value = (
+            p_stop * payoffs[i]
+            + p_continue * future_value
+        )
+
+    # Convert conditional decisions to outcome probabilities
+    log_survival = np.r_[0.0, np.cumsum(log_continue)]
+
+    logp = np.empty(n)
+    logp[:-1] = log_survival[:-1] + log_stop
+    logp[-1] = log_survival[-1]
+
+    return logp
+
+
+
+def qre_probabilities(payoffs_A, payoffs_B, lam):
+    """Return the predicted probability of each outcome."""
+    return np.exp(qre_log_probs(payoffs_A, payoffs_B, lam))
+
+
+
+def evaluate_qre(payoffs_A, payoffs_B, outcomes, lam):
+    """
+    Evaluate AQRE against experimental outcome counts.
+
+    Returns probabilities, expected counts, log-likelihood,
+    mean negative log-likelihood, and multinomial deviance.
+    """
+    counts = np.asarray(outcomes, dtype=float)
+    logp = qre_log_probs(payoffs_A, payoffs_B, lam)
+
+    if (
+        counts.shape != logp.shape
+        or not np.isfinite(counts).all()
+        or np.any(counts < 0)
+        or counts.sum() <= 0
+    ):
+        raise ValueError(
+            "outcomes must match the payoff arrays, "
+            "contain nonnegative counts, and have a positive total."
+        )
+
+    N = counts.sum()
+    probabilities = np.exp(logp)
+
+    # Multinomial log-likelihood (excluding constant)
+    log_likelihood = float(np.dot(counts, logp))
+
+    # Deviance relative to the saturated empirical model
+    mask = counts > 0
+    deviance = 2 * np.sum(
+        counts[mask] *
+        (np.log(counts[mask] / N) - logp[mask])
+    )
+
+    return {
+        "lambda": lam,
+        "probabilities": probabilities,
+        "predicted_counts": N * probabilities,
+        "log_likelihood": log_likelihood,
+        "mean_negative_log_likelihood": -log_likelihood / N,
+        "deviance": max(0.0, float(deviance)),
+        "jensen_shannon_distance": float(jensenshannon(counts/N, probabilities,)),
+        "kl_divergence": max(0.0, float(deviance/(2*N))),
+    }
+
+
+def fit_lambda(payoffs_A, payoffs_B, outcomes, upper_bound=20.0):
+    """
+    Estimate lambda by maximizing multinomial likelihood.
+
+    The search interval is [0, upper_bound].
+    """
+    if not np.isfinite(upper_bound) or upper_bound <= 0:
+        raise ValueError("upper_bound must be finite and positive.")
+
+    counts = np.asarray(outcomes, dtype=float)
+
+    # Validate inputs
+    evaluate_qre(payoffs_A, payoffs_B, counts, 0.0)
+
+    def objective(lam):
+        logp = qre_log_probs(payoffs_A, payoffs_B, lam)
+        return -float(np.dot(counts, logp))
+
+    result = minimize_scalar(
+        objective,
+        bounds=(0.0, upper_bound),
+        method="bounded",
+    )
+
+    # Explicitly check boundaries as well
+    best_lam = min(
+        (0.0, result.x, upper_bound),
+        key=objective
+    )
+
+    return evaluate_qre(
+        payoffs_A, payoffs_B, counts, best_lam
+    )
+
+
+
+################################################ LEVEL - K
+
+
+@dataclass
+class LevelKFit:
+    weights: np.ndarray                      # P(level=k), k=0,...,max_k
+    outcome_probabilities: np.ndarray        # fitted probability of each outcome
+    expected_counts: np.ndarray              # total observed * outcome_probabilities
+    log_likelihood: float                    # multinomial log-likelihood, no constant
+    mean_neg_log_likelihood: float
+    deviance: float                          # 2 * (saturated LL - fitted LL)
+    kl_divergence: float                     # deviance / (2 * number of games)
+    aic: float
+    bic: float
+    converged: bool
+    stop_probabilities: np.ndarray           # [level, player (A=0/B=1), node]
+    pairwise_outcomes: np.ndarray            # [level_A, level_B, outcome]
+
+        
+def _level0_stop_probability(
+    level0,
+    node: int,
+    player: int,
+    a: np.ndarray,
+    b: np.ndarray,
+) -> float:                                  # return the probability [p] of playing take at node [node]
+    n = len(a)
+    if isinstance(level0, str):
+        if level0 == "random_actions":
+            p = 0.5
+        elif level0 == "uniform_outcomes":
+            p = 1.0 / (n - 1 - node)
+        elif level0 == "always_stop":
+            p = 1.0
+        elif level0 == "always_pass":
+            p = 0.0
+        elif level0 == "payoff_max":
+            if player == 0:
+                idx = np.argmax(a)
+            else:
+                idx = np.argmax(b)
+            if idx < n and node == idx:
+                p = 1.0
+            else:
+                p = 0.0
+        else:
+            raise ValueError(f"Unknown level0 definition: {level0!r}")
+            
+    elif callable(level0):
+        p = level0(node, "A" if player == 0 else "B", a, b)
+        
+    else:
+        specification = np.asarray(level0, dtype=float)
+        if specification.ndim == 0:
+            p = float(specification)
+        elif specification.shape == (n - 1,):
+            p = float(specification[node])
+        else:
+            raise ValueError("level0 must be a scalar or an array of length n-1")
+            
+    p = float(p)
+    if not np.isfinite(p) or not 0 <= p <= 1:
+        raise ValueError(f"Invalid level-0 stop probability at node {node}: {p}")
+    return p
+
+
+
+def fit_level_k(
+    payoffs_A: Sequence[float],
+    payoffs_B: Sequence[float],
+    outcomes: Sequence[int],
+    max_k: int,
+    level0,
+    tremble: float = 0.0,
+    n_starts: int = 8,
+    random_state: int = 0,
+) -> LevelKFit:
+    """Fit a common independent level distribution for both players.
+
+    A level-k player (k>=1) best responds to a level-(k-1) opponent.
+    The player anticipates that their own future moves follow level k.
+    Each player's level is drawn once at the start of the game.
+
+    level0 may be a named rule, stop probability, node-wise stop-probability
+    array, or callable (node, player_name, payoffs_A, payoffs_B) -> probability.
+    tremble is an optional probability of replacing a chosen action by a
+    uniformly random stop/pass action, independently at each decision node.
+    """
+    a = np.asarray(payoffs_A, dtype=float)
+    b = np.asarray(payoffs_B, dtype=float)
+    counts = np.asarray(outcomes, dtype=float)
+
+    if a.ndim != 1 or b.shape != a.shape or counts.shape != a.shape or len(a) < 2:
+        raise ValueError("payoffs_A, payoffs_B, outcomes must be 1D, equal-length arrays (n>=2)")
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        raise ValueError("Payoffs must be finite")
+    if not np.all(np.isfinite(counts)) or np.any(counts < 0) or np.any(counts != np.floor(counts)):
+        raise ValueError("outcomes must contain nonnegative integer counts")
+    if np.sum(counts) == 0:
+        raise ValueError("outcomes must include at least one observed game")
+    if not isinstance(max_k, (int, np.integer)) or max_k < 0:
+        raise ValueError("max_k must be a nonnegative integer")
+    if not np.isfinite(tremble) or not 0 <= tremble <= 1:
+        raise ValueError("tremble must lie in [0,1]")
+    if not isinstance(n_starts, int) or n_starts < 1:
+        raise ValueError("n_starts must be a positive integer")
+
+    n = len(a)
+    m = max_k + 1
+    utilities = (a, b)
+    policies = np.full((m, 2, n - 1), np.nan) # number of reasoning levels x 2 players x number of decisions
+
+    # Level 0: exogenously specified behavior at nodes belonging to each player.
+    for node in range(n - 1):
+        player = node % 2
+        p = _level0_stop_probability(level0, node, player, a, b)
+        policies[0, player, node] = (1 - tremble) * p + tremble / 2
+
+    # Backward dynamic programming for each higher level and each player.
+    # Higher-level policies
+    for k in range(1, m):
+        for player in (0, 1):
+
+            # Terminal payoff if every preceding decision is passed
+            V_next = utilities[player][-1]
+
+            for node in reversed(range(n - 1)):
+                stop_payoff = utilities[player][node]
+                current_player = node % 2
+
+                if current_player == player:
+                    # Choose optimal action against the
+                    # opponent's level-(k-1) strategy
+                    optimal_stop = float(stop_payoff >= V_next)
+
+                    p_stop = (
+                        (1 - tremble) * optimal_stop
+                        + tremble * .5
+                    )
+
+                    policies[k, player, node] = p_stop
+
+                else:
+                    # Opponent follows level-(k-1) policy
+                    p_stop = policies[k - 1, current_player, node]
+
+                # Expected payoff conditional on reaching node
+                V_current = (
+                    p_stop * stop_payoff
+                    + (1 - p_stop) * V_next
+                )
+
+                V_next = V_current
+
+    # Conditional outcome probabilities for every possible pair of types.
+    pairwise = np.zeros((m, m, n))
+    survival = np.ones((m, m))
+    for node in range(n - 1):
+        if node % 2 == 0:
+            p_stop = policies[:, 0, node][:, None]
+        else:
+            p_stop = policies[:, 1, node][None, :]
+        pairwise[:, :, node] = survival * p_stop
+        survival = survival * (1 - p_stop)
+    pairwise[:, :, -1] = survival
+
+    if not np.allclose(pairwise.sum(axis=2), 1):
+        raise RuntimeError("Outcome probabilities failed to sum to one")
+    uncovered = np.flatnonzero((counts > 0) & (pairwise.sum(axis=(0, 1)) == 0))
+    if len(uncovered):
+        raise ValueError(
+            f"Observed outcomes {uncovered.tolist()} are impossible under this model. "
+            "Choose a different level0 definition or a positive tremble."
+        )
+
+    def mixture_probs(weights: np.ndarray) -> np.ndarray:
+        return np.einsum("a,b,abt->t", weights, weights, pairwise, optimize=True)
+
+    observed = counts > 0
+
+    def negative_log_likelihood(theta: np.ndarray) -> float:
+        weights = softmax(np.r_[0.0, theta])
+        p = mixture_probs(weights)
+        if np.any(p[observed] <= 0):
+            return np.inf
+        return -float(counts[observed] @ np.log(p[observed]))
+
+    if max_k == 0:
+        weights = np.array([1.0])
+        converged = True
+    else:
+        rng = np.random.default_rng(random_state)
+        starting_points = [np.zeros(max_k)] + [
+            rng.normal(0.0, 1.5, size=max_k) for _ in range(n_starts - 1)
+        ]
+        solutions = [
+            minimize(
+                negative_log_likelihood,
+                start,
+                method="L-BFGS-B",
+                bounds=[(-30.0, 30.0)] * max_k,
+                options={"maxiter": 3000, "ftol": 1e-12},
+            )
+            for start in starting_points
+        ]
+        best = min(solutions, key=lambda result: result.fun)
+        weights = softmax(np.r_[0.0, best.x])
+        converged = bool(best.success)
+
+    probabilities = mixture_probs(weights)
+    total = float(counts.sum())
+    log_likelihood = float(counts[observed] @ np.log(probabilities[observed]))
+    empirical = counts / total
+    saturated_ll = float(counts[observed] @ np.log(empirical[observed]))
+    deviance = max(0.0, 2 * (saturated_ll - log_likelihood))
+    parameter_count = max_k
+
+    return LevelKFit(
+        weights=weights,
+        outcome_probabilities=probabilities,
+        expected_counts=total * probabilities,
+        log_likelihood=log_likelihood,
+        mean_neg_log_likelihood =  - log_likelihood / total,
+        deviance=deviance,
+        kl_divergence=deviance / (2 * total),
+        aic=2 * parameter_count - 2 * log_likelihood,
+        bic=parameter_count * np.log(total) - 2 * log_likelihood,
+        converged=converged,
+        stop_probabilities=policies,
+        pairwise_outcomes=pairwise,
+    )
 
 
 
