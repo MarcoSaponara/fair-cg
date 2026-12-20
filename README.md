@@ -1,8 +1,8 @@
 # The prospect of a fair outcome triggers prosocial behaviour in the Centipede Game
 
-Code to reproduce the results of the work "The prospect of a fair outcome triggers prosocial behaviour in the Centipede Game".
+DATA AND CODE to reproduce the results of the work "The prospect of a fair outcome triggers prosocial behaviour in the Centipede Game".
 
-srcfigures contains the jupyter notebooks to reproduce the figures of the manuscripts.
+srcfigures contains the jupyter notebooks to reproduce all figures in the manuscripts and the appendix.
 srctables contains the r scripts to reproduce the tables in the appendix.
 
  
